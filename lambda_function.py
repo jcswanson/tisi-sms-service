@@ -25,7 +25,8 @@ metrics = Metrics(namespace="Tisi", service="sms-service")
 
 # cognito_user_cache = TTLCache(maxsize=500, ttl=1800)
 # Update this line near the top of your file
-dynamodb_auth_cache = TTLCache(maxsize=1000, ttl=900)
+AUTH_CACHE_TTL_SECONDS = int(os.environ.get('AUTH_CACHE_TTL_SECONDS', '120'))
+dynamodb_auth_cache = TTLCache(maxsize=1000, ttl=AUTH_CACHE_TTL_SECONDS)
 
 dynamodb = boto3.resource('dynamodb')
 sns = boto3.client('sns')
@@ -119,11 +120,9 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
             "service": "dynamodb_auth"
         })
         
-        # Check if user exists
+        # Check if user exists (do not cache negative lookups)
         if not response.get('Items'):
-            result = (False, None)
-            dynamodb_auth_cache[cache_key] = result
-            return result
+            return (False, None)
             
         user_item = response['Items'][0]
         
@@ -135,9 +134,7 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
                 "phone": phone_number,
                 "status": subscription_status
             })
-            result = (False, None)
-            dynamodb_auth_cache[cache_key] = result
-            return result
+            return (False, None)
         
         # Check service phone number if set
         service_phone = user_item.get('servicePhoneNumber')
@@ -148,9 +145,7 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
                 "expected": service_phone,
                 "received": destination_number
             })
-            result = (False, None)
-            dynamodb_auth_cache[cache_key] = result
-            return result
+            return (False, None)
         
         # Get user email for logging
         user_email = user_item.get('email', 'unknown')
@@ -173,9 +168,8 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
             "error": str(e),
             "transaction_id": transaction_id,
         })
-        result = (False, None)
-        dynamodb_auth_cache[cache_key] = result
-        return result
+        # Never cache transient DynamoDB errors
+        return (False, None)
 
 
 def validate_and_clean_message(message_body: str) -> Optional[str]:
