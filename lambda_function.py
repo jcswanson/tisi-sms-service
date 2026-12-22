@@ -1,9 +1,8 @@
 # Text It Search It | Version 12 | @jcswanson
 # - Removed Cognito authentication, replaced with DynamoDB auth only
 
-import json
+import hashlib
 import os
-import logging
 import re
 import time
 from typing import Optional, Tuple
@@ -17,20 +16,16 @@ from cachetools import TTLCache
 import urllib3
 from urllib3.util.retry import Retry
 import boto3
-from botocore.exceptions import ClientError
 
-logger = Logger(service="tisi-sms", sampling_rate=0.8)
+LOG_SAMPLING_RATE = float(os.environ.get("LOG_SAMPLING_RATE", "0.0"))
+logger = Logger(service="tisi-sms", sampling_rate=LOG_SAMPLING_RATE)
 tracer = Tracer(service="tisi-sms")
 metrics = Metrics(namespace="Tisi", service="sms-service")
 
-# cognito_user_cache = TTLCache(maxsize=500, ttl=1800)
-# Update this line near the top of your file
 dynamodb_auth_cache = TTLCache(maxsize=1000, ttl=900)
 
 dynamodb = boto3.resource('dynamodb')
 sns = boto3.client('sns')
-# cognito = boto3.client('cognito-idp')
-# COGNITO_USER_POOL_ID = os.environ['COGNITO_USER_POOL_ID']
 PERPLEXITY_API_URL = os.environ['PERPLEXITY_API_URL']
 PERPLEXITY_API_KEY = os.environ['PERPLEXITY_API_KEY']
 DYNAMODB_TABLE_NAME = os.environ['DYNAMODB_TABLE_NAME']
@@ -64,35 +59,12 @@ def send_error_message_to_user(phone_number: str, origination_number: str, trans
         logger.error("Failed to send error message", extra={"transaction_id": transaction_id, "error": str(e)})
         metrics.add_metric(name="ErrorNotificationFailed", unit=MetricUnit.Count, value=1)
 
-# INCLUDED IN VERSION 11
-# def get_cognito_user_cached(phone_number: str, transaction_id: str) -> dict:
-#     cache_key = f"cognito_user:{phone_number}"
-#     if cache_key in cognito_user_cache:
-#         return cognito_user_cache[cache_key]
-#     start_time = time.time()
-#     try:
-#         response = cognito.list_users(
-#             UserPoolId=COGNITO_USER_POOL_ID,
-#             Filter=f'phone_number = "{phone_number}"'
-#         )
-#         duration_ms = int((time.time() - start_time) * 1000)
-#         logger.info("Cognito lookup duration", extra={
-#             "transaction_id": transaction_id,
-#             "duration_ms": duration_ms,
-#             "service": "cognito"
-#         })
-#         cognito_user_cache[cache_key] = response
-#         return response
-#     except Exception as e:
-#         duration_ms = int((time.time() - start_time) * 1000)
-#         logger.error("Cognito lookup failed", extra={
-#             "phone": phone_number,
-#             "error": str(e),
-#             "transaction_id": transaction_id,
-#             "duration_ms": duration_ms,
-#         })
-#         cognito_user_cache[cache_key] = {'Users': []}
-#         return {'Users': []}
+def _hash_identifier(value: Optional[str]) -> str:
+    """Return a short non-reversible hash for log correlation without storing PII."""
+    if not value or value == 'unknown':
+        return 'unknown'
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:12]
+
 
 def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str, transaction_id: str) -> Tuple[bool, Optional[str]]:
     """Streamlined authorization using only DynamoDB for maximum performance"""
@@ -132,7 +104,7 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
         if subscription_status != 'active':
             logger.info("User subscription not active", extra={
                 "transaction_id": transaction_id,
-                "phone": phone_number,
+                "user_hash": _hash_identifier(phone_number),
                 "status": subscription_status
             })
             result = (False, None)
@@ -144,9 +116,7 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
         if service_phone and service_phone != destination_number:
             logger.warning("Service phone mismatch", extra={
                 "transaction_id": transaction_id,
-                "phone": phone_number,
-                "expected": service_phone,
-                "received": destination_number
+                "user_hash": _hash_identifier(phone_number)
             })
             result = (False, None)
             dynamodb_auth_cache[cache_key] = result
@@ -161,15 +131,14 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
         
         logger.info("User authorized successfully", extra={
             "transaction_id": transaction_id,
-            "phone": phone_number,
-            "email": user_email
+            "user_hash": _hash_identifier(phone_number)
         })
         
         return result
         
     except Exception as e:
         logger.error("DynamoDB authorization error", extra={
-            "phone": phone_number,
+            "user_hash": _hash_identifier(phone_number),
             "error": str(e),
             "transaction_id": transaction_id,
         })
@@ -458,12 +427,6 @@ def lambda_handler(event: dict, context):
         destination_number = sns_message.get('destinationNumber', 'unknown')
         if handle_keywords(message_content, sender_phone):
             return {'statusCode': 200, 'body': 'Keyword processed'}
-        # VERSION 11 CODE: Replace this line:
-        # is_authorized, user_email = is_user_authorized_optimized(
-        #     sender_phone, destination_number, transaction_id
-        # )
-
-        # With this:
         is_authorized, user_email = is_user_authorized_dynamodb_only(
             sender_phone, destination_number, transaction_id
         )
@@ -471,7 +434,7 @@ def lambda_handler(event: dict, context):
         if not is_authorized:
             logger.warning("Unauthorized access", extra={
                 "transaction_id": transaction_id,
-                "phone": sender_phone,
+                "user_hash": _hash_identifier(sender_phone),
                 "version": version
             })
             metrics.add_metric(name="UnauthorizedAccess", unit=MetricUnit.Count, value=1)
@@ -481,10 +444,9 @@ def lambda_handler(event: dict, context):
             perplexity_response = query_perplexity(message_content, transaction_id)
             logger.info("User query processed", extra={
                 "transaction_id": transaction_id,
-                "phone": sender_phone,
-                "email": user_email or "none",
-                "query": original_query,
-                "response": perplexity_response[:280],
+                "user_hash": _hash_identifier(sender_phone),
+                "query_length": len(original_query or ""),
+                "response_length": len(perplexity_response or ""),
                 "version": version
             })
             send_sms(sender_phone, perplexity_response, destination_number, transaction_id)
@@ -493,9 +455,7 @@ def lambda_handler(event: dict, context):
         except Exception as e:
             logger.error("Error during Perplexity or SMS send", extra={
                 "transaction_id": transaction_id,
-                "phone": sender_phone or "unknown",
-                "email": user_email or "none",
-                "query": original_query or "none",
+                "user_hash": _hash_identifier(sender_phone),
                 "error": str(e),
                 "version": version
             })
@@ -506,9 +466,7 @@ def lambda_handler(event: dict, context):
     except Exception as e:
         logger.error("Fatal error in lambda_handler", extra={
             "transaction_id": transaction_id,
-            "phone": sender_phone or "unknown",
-            "email": user_email or "none",
-            "query": original_query or "none",
+            "user_hash": _hash_identifier(sender_phone),
             "error": str(e),
             "version": version
         })
