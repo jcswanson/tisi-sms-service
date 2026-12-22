@@ -381,17 +381,39 @@ def validate_and_truncate_response(text: str, transaction_id: str) -> str:
         # Return a safe fallback
         return "Unable to process response properly."
 
+URL_RE = re.compile(r'https?://[^\s<>()]+')
+
+
 def clean_response(text: str) -> str:
-    """Enhanced response cleaning function"""
+    """Strip Markdown formatting and numeric citations while preserving URLs and ordinary punctuation."""
     try:
-        # Remove markdown formatting
-        text = re.sub(r'[*#`_~]', '', text)
-        # Remove citations and reference markers
-        text = re.sub(r'\[\d*\]', '', text)
-        # Remove extra whitespace
-        text = ' '.join(text.split()).strip()
-        return text
-    except:
+        # Unwrap Markdown links [label](https://...) into "label (https://...)"
+        text = re.sub(r'\[([^\]]+)\]\((https?://[^)\s]+)\)', r'\1 (\2)', text)
+
+        # Protect URLs with placeholders before stripping Markdown syntax
+        urls = []
+        def _save_url(match):
+            urls.append(match.group(0))
+            return f'\x00URLTOKEN{len(urls) - 1}\x00'
+        text = URL_RE.sub(_save_url, text)
+
+        # Strip only actual Markdown syntax
+        text = re.sub(r'(?m)^#{1,6}\s+', '', text)
+        text = re.sub(r'(\*{2}|__)(.*?)\1', r'\2', text)
+        text = re.sub(r'~~(.*?)~~', r'\1', text)
+        text = re.sub(r'`([^`]+)`', r'\1', text)
+        text = re.sub(r'(?<!\w)\*([^*]+)\*(?!\w)', r'\1', text)
+        text = re.sub(r'(?<!\w)_([^_]+)_(?!\w)', r'\1', text)
+        # Remove numeric citation markers like [1], [2]
+        text = re.sub(r'\[\d+\]', '', text)
+
+        # Restore protected URLs
+        for i, url in enumerate(urls):
+            text = text.replace(f'\x00URLTOKEN{i}\x00', url)
+
+        # Normalize whitespace
+        return ' '.join(text.split()).strip()
+    except Exception:
         return "Response formatting error."
 
 def send_sms(phone_number: str, message: str, origination_number: str, transaction_id: str):
