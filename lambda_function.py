@@ -6,6 +6,7 @@ import os
 import logging
 import re
 import time
+from datetime import datetime, timezone, timedelta
 from typing import Optional, Tuple
 try:
     import ujson as json_lib
@@ -26,6 +27,8 @@ metrics = Metrics(namespace="Tisi", service="sms-service")
 # cognito_user_cache = TTLCache(maxsize=500, ttl=1800)
 # Update this line near the top of your file
 dynamodb_auth_cache = TTLCache(maxsize=1000, ttl=900)
+inactive_notice_cache = TTLCache(maxsize=2000, ttl=86400)
+INACTIVE_NOTICE_COOLDOWN_HOURS = int(os.environ.get('INACTIVE_NOTICE_COOLDOWN_HOURS', '24'))
 
 dynamodb = boto3.resource('dynamodb')
 sns = boto3.client('sns')
@@ -126,6 +129,14 @@ def is_user_authorized_dynamodb_only(phone_number: str, destination_number: str,
             return result
             
         user_item = response['Items'][0]
+
+        # Check opt-out status
+        if user_item.get('optedOut') is True:
+            logger.info("User has opted out of SMS", extra={
+                "transaction_id": transaction_id,
+                "phone": phone_number
+            })
+            return (False, None)
         
         # Check subscription status
         subscription_status = user_item.get('subscriptionStatus')
@@ -184,16 +195,171 @@ def validate_and_clean_message(message_body: str) -> Optional[str]:
     cleaned = message_body.strip().lower()
     return cleaned if cleaned else None
 
-def handle_keywords(message_body: str, phone_number: str) -> bool:
+STOP_CONFIRMATION_MESSAGE = (
+    "You have been unsubscribed from Text It Search It SMS messages. "
+    "Reply JOIN to resubscribe. Note: to cancel billing, manage your subscription at textitsearchit.com."
+)
+
+HELP_MESSAGE = (
+    "Text It Search It Help: Text any question to get a quick answer. "
+    "Manage your subscription or get support at textitsearchit.com. "
+    "Reply STOP to opt out of SMS messages or JOIN to resubscribe. Msg & data rates may apply."
+)
+
+JOIN_ACTIVE_MESSAGE = (
+    "Welcome back to Text It Search It! You are opted in to SMS messages. "
+    "Text any question to get started, or reply STOP at any time to opt out."
+)
+
+JOIN_INACTIVE_MESSAGE = (
+    "You are opted in to Text It Search It SMS messages, but your subscription is not currently active. "
+    "Visit textitsearchit.com to subscribe or reactivate your account."
+)
+
+INACTIVE_SUBSCRIPTION_MESSAGE = (
+    "Your Text It Search It subscription is currently inactive. "
+    "Please visit textitsearchit.com to subscribe or update your billing details. "
+    "Reply STOP to opt out or HELP for support."
+)
+
+
+def _lookup_user_by_phone(phone_number: str) -> Optional[dict]:
+    """Look up a user record in DynamoDB by phoneNumber GSI."""
+    response = table.query(
+        IndexName='phoneNumber-index',
+        KeyConditionExpression='phoneNumber = :phone',
+        ExpressionAttributeValues={':phone': phone_number}
+    )
+    items = response.get('Items', [])
+    return items[0] if items else None
+
+
+def _invalidate_auth_cache(phone_number: str, destination_number: str):
+    cache_key = f"auth_ddb:{phone_number}:{destination_number}"
+    dynamodb_auth_cache.pop(cache_key, None)
+
+
+def handle_keywords(
+    message_body: str,
+    phone_number: str,
+    destination_number: Optional[str] = None,
+    transaction_id: str = "keyword"
+) -> bool:
     cleaned_message = validate_and_clean_message(message_body)
     if not cleaned_message:
         return False
+
     if cleaned_message == 'stop':
-        # Update subscription status logic
+        user_item = None
+        try:
+            user_item = _lookup_user_by_phone(phone_number)
+            if user_item and user_item.get('id'):
+                table.update_item(
+                    Key={'id': user_item['id']},
+                    UpdateExpression='SET optedOut = :opted_out, optedOutAt = :ts',
+                    ExpressionAttributeValues={
+                        ':opted_out': True,
+                        ':ts': datetime.now(timezone.utc).isoformat()
+                    }
+                )
+        except Exception as e:
+            logger.error("Failed to persist STOP opt-out in DynamoDB", extra={
+                "transaction_id": transaction_id,
+                "error": str(e)
+            })
+        if destination_number:
+            _invalidate_auth_cache(phone_number, destination_number)
+            send_sms(phone_number, STOP_CONFIRMATION_MESSAGE, destination_number, transaction_id)
+        metrics.add_metric(name="KeywordStopProcessed", unit=MetricUnit.Count, value=1)
         return True
-    elif cleaned_message in ('help', 'join'):
+
+    if cleaned_message == 'help':
+        if destination_number:
+            send_sms(phone_number, HELP_MESSAGE, destination_number, transaction_id)
+        metrics.add_metric(name="KeywordHelpProcessed", unit=MetricUnit.Count, value=1)
         return True
+
+    if cleaned_message in ('join', 'start'):
+        is_active = False
+        try:
+            user_item = _lookup_user_by_phone(phone_number)
+            if user_item and user_item.get('id'):
+                table.update_item(
+                    Key={'id': user_item['id']},
+                    UpdateExpression='SET optedOut = :opted_out REMOVE optedOutAt',
+                    ExpressionAttributeValues={':opted_out': False}
+                )
+                is_active = user_item.get('subscriptionStatus') == 'active'
+        except Exception as e:
+            logger.error("Failed to persist JOIN opt-in in DynamoDB", extra={
+                "transaction_id": transaction_id,
+                "error": str(e)
+            })
+        if destination_number:
+            _invalidate_auth_cache(phone_number, destination_number)
+            reply = JOIN_ACTIVE_MESSAGE if is_active else JOIN_INACTIVE_MESSAGE
+            send_sms(phone_number, reply, destination_number, transaction_id)
+        metrics.add_metric(name="KeywordJoinProcessed", unit=MetricUnit.Count, value=1)
+        return True
+
     return False
+
+
+def send_inactive_user_notice_if_allowed(
+    phone_number: str,
+    destination_number: str,
+    transaction_id: str
+) -> bool:
+    """Send a rate-limited (default 24h) billing/signup notice to unauthorized/inactive users.
+    Never replies to users who have opted out via STOP.
+    """
+    if not phone_number or not destination_number or phone_number == 'unknown' or destination_number == 'unknown':
+        return False
+
+    now = datetime.now(timezone.utc)
+    user_item = None
+    try:
+        user_item = _lookup_user_by_phone(phone_number)
+    except Exception as e:
+        logger.warning("Failed to look up user for inactive notice", extra={
+            "transaction_id": transaction_id,
+            "error": str(e)
+        })
+
+    if user_item:
+        if user_item.get('optedOut') is True:
+            return False
+        last_sent = user_item.get('lastInactiveNoticeSent')
+        if last_sent:
+            try:
+                last_dt = datetime.fromisoformat(last_sent.replace('Z', '+00:00'))
+                if now - last_dt < timedelta(hours=INACTIVE_NOTICE_COOLDOWN_HOURS):
+                    return False
+            except ValueError:
+                pass
+    else:
+        if phone_number in inactive_notice_cache:
+            return False
+
+    send_sms(phone_number, INACTIVE_SUBSCRIPTION_MESSAGE, destination_number, transaction_id)
+    metrics.add_metric(name="InactiveNoticeSent", unit=MetricUnit.Count, value=1)
+
+    if user_item and user_item.get('id'):
+        try:
+            table.update_item(
+                Key={'id': user_item['id']},
+                UpdateExpression='SET lastInactiveNoticeSent = :ts',
+                ExpressionAttributeValues={':ts': now.isoformat()}
+            )
+        except Exception as e:
+            logger.warning("Failed to record lastInactiveNoticeSent", extra={
+                "transaction_id": transaction_id,
+                "error": str(e)
+            })
+    else:
+        inactive_notice_cache[phone_number] = now.isoformat()
+
+    return True
 
 def query_perplexity(query: str, transaction_id: str) -> str:
     """Enhanced Perplexity API call with improved prompting and response handling"""
@@ -456,7 +622,7 @@ def lambda_handler(event: dict, context):
         sender_phone = sns_message.get('originationNumber', 'unknown')
         message_content = sns_message.get('messageBody', '')
         destination_number = sns_message.get('destinationNumber', 'unknown')
-        if handle_keywords(message_content, sender_phone):
+        if handle_keywords(message_content, sender_phone, destination_number, transaction_id):
             return {'statusCode': 200, 'body': 'Keyword processed'}
         # VERSION 11 CODE: Replace this line:
         # is_authorized, user_email = is_user_authorized_optimized(
@@ -475,6 +641,13 @@ def lambda_handler(event: dict, context):
                 "version": version
             })
             metrics.add_metric(name="UnauthorizedAccess", unit=MetricUnit.Count, value=1)
+            try:
+                send_inactive_user_notice_if_allowed(sender_phone, destination_number, transaction_id)
+            except Exception as notice_err:
+                logger.error("Failed to send inactive notice", extra={
+                    "transaction_id": transaction_id,
+                    "error": str(notice_err)
+                })
             return {'statusCode': 403, 'body': 'Unauthorized'}
         original_query = message_content
         try:
